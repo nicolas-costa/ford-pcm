@@ -1,7 +1,9 @@
 # 20 — Checksum PCM 9U75GB vs mecanismo TCM (Silver Oak)
 
-**Data:** 2026-08-23  
-**Status:** **REFUTADO** — o modelo CRC-16/ARC + headers `0000FFFF` do TCM **não** reproduz nenhum checksum armazenado no PCM.  
+**Data:** 2026-08-24
+**Status:** **PARCIALMENTE RESOLVIDO** — o modelo TCM continua refutado, mas a engine
+PCM `sub_18F88`, os 64 checksums do journal/NVM e o checksum runtime da partição
+CAL foram reproduzidos. O checksum de transporte VBF/PHF ainda é **DESCONHECIDO**.
 **Referência TCM (não revalidada neste repo):** `../ford-tcm/4f27e-docs/30-checksum-state-and-open-questions.md`  
 **Imagem PCM:** `firmwares/9U75GB/9U75GB.ELMConfig_realcal_IDA_aligned.bin` (2 MB, merge realcal)
 
@@ -96,34 +98,218 @@ Aplicado ao `9U75GB.from_phf.aligned.bin` (shift +3 do GB): calculado **`0x4991`
 
 ---
 
-## 7. HIPÓTESE — footers em setores `0x1N00F5` (cal alta)
+## 7. FATO — engine PCM e checksums do journal/NVM reproduzidos
 
-Nos blocos 64 KB `0x1B0000`, `0x1D0000`, `0x1E0000` há um padrão repetido em `base+0xF5`:
+### 7.1 Engine em assembly: `sub_18F88 @ 0x18F88`
 
-```text
-… FF FF FF F0 A5 0F 5A … 73 FE 8C 01  (bloco 0x1B)
-…                           93 AB 6C 54  (bloco 0x1D)
-…                           B7 50 48 AF  (bloco 0x1E)
+O MCP do IDA foi usado sobre o input confirmado
+`9U75GB.ELMConfig_realcal_IDA_aligned.bin` (MD5
+`1f84d6a5c6625512bfcfc34dd933222f`, PPC, ROM `0x0–0x200000`). O loop real é:
+
+```asm
+18F98  andi. r11,r7,0xFF       ; low byte do estado
+18F9C  lbz   r10,0(r6)         ; próximo byte
+18FA0  srwi  r7,r7,8
+18FA4  xor   r11,r11,r10
+18FA8  slwi  r9,r11,1
+18FAC  lis   r8,0x14
+18FB0  addi  r8,r8,0x1F8       ; tabela u16 @ 0x1401F8
+18FB4  lhzx  r10,r9,r8
+18FBC  xor   r7,r10,r11        ; table[(crc^byte)&0xFF] ^ crc>>8
+18FC0  andi. r7,r7,0xFFFF
+18FC4  addi  r6,r6,1
+18FC8  addi  r5,r5,-1
+18FD0  bgt   0x18F98
+18FD4  not   r9,r7
+18FD8  slwi  r8,r9,16
+18FDC  add   r3,r7,r8           ; (~crc<<16) | crc
 ```
 
-Testado sem sucesso contra CRC-16/ARC (`init 0/0xFFFF`) e CRC-32 (zlib / MPEG-2) sobre o setor inteiro, prefixo `0..0xF4`, e janelas `0x100..0xFFEF`.
+Os primeiros words da tabela `@0x1401F8` são
+`0000 1189 2312 329B 4624 57AD 6536 74BF`. Eles são gerados pelo polinômio
+refletido **`0x8408`** (família CRC-16/CCITT/KERMIT). Parâmetros consumidos aqui:
 
-**DESCONHECIDO:** se estes dwords são checksum de setor, assinatura de ferramenta (ELMConfig), ou metadado VBF embutido no dump merge. **Não** são reproduzíveis pelo modelo TCM.
+| Parâmetro | Valor provado |
+|---|---|
+| Update | LSB-first/table-driven, `poly_reflected=0x8408` |
+| Init | `0x096D` (`lwz r20,-0x737C(r2)` → `0x15BD94 = 0017096D`; `andi 0xFFFF`) |
+| Xorout do CRC-16 | `0x0000` |
+| Stored de 32 bits | `((~crc & 0xFFFF) << 16) \| crc` |
+| Shift runtime→BIN | **0** dentro do dump realcal; ponteiro passado é `slot+0x14` |
+
+### 7.2 Estrutura e ranges exatos
+
+O descritor `@0x141F70` contém os bytes
+`001B0000 00010000 0004FF00 ...`: setor inicial `0x1B0000`, tamanho
+`0x10000`. Ponteiros em `0x15BF04/0x15BF24/0x15BF2C/0x15BF44` selecionam
+`0x141F60` ou `0x141F70`.
+
+Os três headers de setor (`0x1B0000`, `0x1D0000`, `0x1E0000`) têm:
+
+```text
++0x06: 09 6D       init CRC
++0x0A: 0B 00       stride dos slots
+```
+
+Cada slot começa em `sector+0x100+n*0xB00` e tem:
+
+```text
+slot+0x04: F0 A5 0F 5A              magic
+slot+0x10: [~crc:2 BE][crc:2 BE]     stored_ck
+slot+0x14..slot+0xA5B inclusive      stream, 0xA48 bytes
+```
+
+O tamanho não foi inferido do dump: `sub_1978C @ 0x1982C–0x19878` carrega o
+init de `header+6`, calcula `slot = header+0x100+index*header[+0x0A]`, chama
+`sub_18F88(slot+0x14, 2632)` e compara o resultado com `slot+0x10`.
+`2632 = 0xA48`. `sub_19948 @ 0x19AD0–0x19B14` mostra a origem lógica
+concatenada em RAM: `0x3F8FB0–0x3F93F7` (`0x448`) e
+`0x3F93F8–0x3F99F7` (`0x600`).
+
+### 7.3 Validação stock reproduzível
+
+Script: `scripts/pcm_checksum_verify.py`.
+
+| Imagem | Registros encontrados | `calc == stored` |
+|---|---:|---:|
+| `9U75GB.ELMConfig_realcal_IDA_aligned.bin` | 64 | **64/64** |
+| `9U75GB.from_phf.aligned.bin` | 0 | N/A — setores são `0xFF` |
+
+Amostras exatas:
+
+| Slot | Range inclusiva | stored @ | CRC-16 calculado | dword calculado/gravado |
+|---|---|---|---|---|
+| `0x1B0100` | `0x1B0114–0x1B0B5B` | `0x1B0110` | `0x8C01` | `0x73FE8C01` |
+| `0x1D0100` | `0x1D0114–0x1D0B5B` | `0x1D0110` | `0x6C54` | `0x93AB6C54` |
+| `0x1E0100` | `0x1E0114–0x1E0B5B` | `0x1E0110` | `0x48AF` | `0xB75048AF` |
+
+O resultado anterior de CRC-16/ARC e CRC-32 sobre “setor inteiro” falhava
+porque o objeto correto é um **slot de `0xB00` com payload em `+0x14` e
+comprimento `0xA48`**, e o algoritmo é `0x8408`, não `0xA001`.
+
+### 7.4 FATO — recálculo pós-patch e linearidade
+
+Self-test sem gravar arquivo: flip `0x01` em `0x1B015C`.
+
+```text
+old_crc                         = 0x8C01
+CRC16_8408(delta[0xA48], init=0) = 0xED5D
+old_crc XOR delta_crc           = 0x615C
+recálculo direto do payload     = 0x615C
+novo stored dword               = 0x9EA3615C
+```
+
+Logo a identidade usada no TCM continua válida para esta transformação linear,
+mas com a engine/range PCM provada. O script recalcula o dword de todos os slots
+afetados e nunca modifica a imagem de entrada; `--output` é obrigatório para
+escrever uma cópia.
+
+### 7.5 FATO — sweep ARC solicitado continua negativo
+
+Na imagem realcal, a varredura de descritores
+`[ck:2][count:2][(start,end)×count][FFFFFFFF]`, ranges válidas no espaço de
+2 MB e total `>=0x4000`, encontrou **0 candidatos**. Consequentemente, o sweep
+CRC-16/ARC (`init 0/0xFFFF`, shift `-64…+64`) produziu **0 matches**.
+
+Nas três faixas fixas, os 33 shifts `-16…+16` produziram 33 resultados distintos
+por init. Pontos de auditoria (`shift` = índice BIN menos EA runtime):
+
+| Range | init | shift −4 | shift 0 | shift +3 |
+|---|---:|---:|---:|---:|
+| `0x120000–0x17FFFF` | `0x0000` | `0x44AA` | `0xA875` | `0xDB4B` |
+| idem | `0xFFFF` | `0x46CE` | `0xAA11` | `0xD92F` |
+| `0x140000–0x16FFFF` | `0x0000` | `0x08F9` | `0xC680` | `0xD518` |
+| idem | `0xFFFF` | `0x13F9` | `0xDD80` | `0xCE18` |
+| `0x1556EC–0x1EEF7F` | `0x0000` | `0xDED0` | `0xAF76` | `0x4E79` |
+| idem | `0xFFFF` | `0xE08E` | `0x9128` | `0x7027` |
 
 ---
 
-## 8. Impacto no patch `dem_130` (doc 19)
+## 8. FATO — layout e checksum runtime da partição CAL
+
+### 8.1 O layout PCM não é Master/Block0/Block1/Block2/Block3 do TCM
+
+O mapa do linker está embutido em `0x6CE70–0x6CF30`, em registros
+`[flags:4][nome:8][start:4][size:4]`. Entradas relevantes:
+
+| Registro | Start | Size / limite |
+|---|---:|---:|
+| `CAL_Beg` @ `0x6CE70` | `0x140000` | `0x000008` |
+| `.rodata` @ `0x6CE98` | `0x140008` | `0x01B104` |
+| `.sdata2` @ `0x6CEC0` | `0x15B110` | `0x0059A4` |
+| `CAL_End` @ `0x6CEE8` | `0x180000` | `0` |
+| `EFLASH_E` @ `0x6CF24` | `0x200000` | `0` |
+
+Logo a partição lógica de calibração do PCM é
+**`0x140000–0x17FFFF`**, incluindo `0x14E940` e `0x15E5C0`. Não há headers
+PCM nos offsets Block0/1/2/3/Master do TCM; os nomes e limites PCM acima vêm do
+próprio linker da aplicação.
+
+### 8.2 Algoritmo aditivo sobre a CAL inteira
+
+`sub_23FC @ 0x24A8–0x250C` carrega `r7=0x140000`, calcula
+`0x180000-0x140000`, percorre `0x10000` dwords e acumula cada word big-endian
+de 32 bits com wrap módulo `2^32`. No final grava `neg r12` junto do marcador
+`GoodData` em RAM:
+
+```text
+cal_runtime_ck = -sum(u32_BE(BIN[0x140000:0x180000])) mod 2^32
+```
+
+`sub_2548 @ 0x2594–0x2624` percorre os mesmos `0x40000` bytes e aceita quando:
+
+```text
+sum32_BE(CAL) + cal_runtime_ck == 0 mod 2^32
+```
+
+Validação reproduzível na imagem realcal:
+
+| Imagem | `sum32_BE(CAL)` | checksum `−sum` | soma final |
+|---|---:|---:|---:|
+| realcal stock | `0x3FF6F7CE` | **`0xC0090832`** | `0x00000000` |
+| PHF stock com buraco | `0x3420B4EE` | `0xCBDF4B12` | `0x00000000` |
+
+O valor é **gerado em RAM** durante a cópia; `sub_23FC/sub_2548` não leem um
+`stored_ck` estático da CAL no BIN.
+
+### 8.3 Recálculo do patch de calibração
+
+Para trocar um dword `old` por `new`:
+
+```text
+new_ck = (old_ck + old - new) mod 2^32
+```
+
+Teste em `0x14E940`, `0xC1A00000 → 0x41E80000` (`29.0f`):
+
+```text
+stock runtime ck = 0xC0090832
+delta recalc     = 0x3FC10832
+direct recalc    = 0x3FC10832
+```
+
+O script agora reporta este valor antes/depois do patch, mas não o grava em um
+offset inventado porque o firmware o cria em RAM.
+
+---
+
+## 9. Impacto no patch `dem_130` (doc 19)
 
 | Patch | Região | Checksum necessário |
 |---|---|---|
-| Dimmer cal (`0x14E910`, `0x15E5C0`, …) | buraco realcal `0x14xxxx–0x15xxxx` | **DESCONHECIDO** — TCM model não aplica |
+| Dimmer cal (`0x14E910`, `0x15E5C0`, …) | CAL `0x140000–0x17FFFF` | **Runtime resolvido:** `−sum32_BE`; transporte VBF/PHF desconhecido |
 | Codecave código (`sub_452A8` branch) | strategy `0x0–0x100000` | **DESCONHECIDO** — doc 19 já bloqueava flash |
 
-Até localizar a engine PCM (bootloader ou SBL), **não gerar imagem de gravação**.
+Teste explícito no script: `--patch 0x14E940:41E80000` reporta
+`0xC0090832 → 0x3FC10832`, sem gravar checksum estático. Os oito callsites MCP de
+`sub_18F88` (`0x186B8`, `0x186D8`, `0x18908`, `0x18928`, `0x19870`,
+`0x19AEC`, `0x19B10`, `0x19BD8`) pertencem ao mesmo journal/NVM; nenhum aponta
+para a calibração principal. O caminho CAL usa `sub_23FC/sub_2548`. Ainda assim,
+**não gerar imagem de gravação do doc 19** até fechar o checksum de transporte.
 
 ---
 
-## 9. Próximo passo de maior ROI *(alinhado ao que funcionou no TCM — doc 25 §25.25)*
+## 10. Próximo passo de maior ROI
 
 No TCM o breakthrough **não** foi RE do secondary bootloader nem upload SBL pelo FORScan
 (caminho refutado). Foi:
@@ -137,18 +323,25 @@ No TCM o breakthrough **não** foi RE do secondary bootloader nem upload SBL pel
 
 | Passo | Ação no PCM 9U75GB |
 |---|---|
-| 1 | **Bruteforce CRC-16** (e variantes) sobre faixas de cal conhecidas (`0x120000–0x1E0000`), sweep de **shift −16…+16** e init (`0`, `0xFFFF`) — o GB usa shift **+3** no PHF, não assumir −4. |
-| 2 | Localizar na imagem PCM a **tabela de descritores** + headers (equivalente a `0x1047C` / `0x02FBFC` do TCM) — offsets **diferentes** do TCM; varredura já provou que os EAs canônicos do TCM não aplicam. |
-| 3 | Se bruteforce falhar: **IDA na região código `0x0–0x100000`** buscando loop de 8 bits + poly (como `0x1639C` no TCM) — pode estar no boot **ou** na app; o critério é a **função**, não o segmento. |
-| 4 | **VBF de cal** (doc 07 §5): checksum que o FORScan valida no upload pode estar no **arquivo VBF**, não no strategy BIN — paralelo ao layer container PHF (`FILE CHECKSUM` = soma de bytes, ≠ CRC de bloco). |
+| 1 | Obter o **VBF de calibração** (doc 07 §5) e extrair header/ranges/checksum. O checksum runtime da aplicação já está fechado; o bloqueio restante é a layer de transporte/programação. |
+| 2 | No MCP, rastrear assembly dos handlers UDS `RequestDownload/TransferData/TransferExit` até a comparação final, buscando função indireta/tabela (XREF simples pode perder `mtctr/bctrl`). |
+| 3 | Determinar se o `FILE CHECKSUM 0x2E7F` do PHF usa soma sobre o stream codificado/comprimido, não sobre o aligned BIN; o modelo `sum(aligned)-0x03B2` deu `0x4991` e está refutado para este GB. |
 
 **Não** reutilizar `build_patched_firmware.py` / ranges Block3 do TCM até existir `stored == calc` no PCM.
 
 ---
 
-## 10. Resumo executivo
+## 11. Resumo executivo
 
-- **O mecanismo TCM (CRC-16/ARC, headers `0000FFFF`, shift −4) não reproduz nenhum checksum armazenado no PCM 9U75GB** com shift 0 ou −4 e descritores TCM-style — varredura completa **0 matches**.
-- **Isso não prova que o PCM não usa CRC-16/ARC** — só que offsets/ranges/shift do TCM não transferem. O TCM também falhou até encontrar o **−4** (FATO 25.25); o PCM pode exigir outro shift (+3?) ou outra tabela de blocos.
-- **“RE do bootloader” foi recomendação mal formulada.** O caminho certo espelha o TCM: bruteforce + localizar engine/descritores na **imagem**, depois VBF se necessário.
-- **Flash do doc 19 continua bloqueada** até `calc == stored` em pelo menos um bloco PCM.
+- **Engine PCM provada:** `sub_18F88 @0x18F88`, CRC refletido `poly=0x8408`,
+  init `0x096D`, stored `(~crc<<16)|crc`; **64/64 slots** fecham no realcal.
+- **Ranges provadas:** por slot, `+0x14–+0xA5B` (`0xA48` bytes), stored
+  `+0x10`, shift BIN/runtime **0**. Exemplos: `0x73FE8C01 @0x1B0110`,
+  `0x93AB6C54 @0x1D0110`, `0xB75048AF @0x1E0110`.
+- **Modelo TCM continua refutado:** 0 descritores plausíveis e 0 matches ARC em
+  shifts `−64…+64`; não portar offsets/ranges.
+- **CAL PCM provada:** linker delimita `0x140000–0x17FFFF`; `sub_23FC/sub_2548`
+  usam `−sum32_BE`, stock `0xC0090832`. Patch-exemplo em `0x14E940` produz
+  `0x3FC10832`, igual por delta e recálculo direto.
+- **Flash do doc 19 continua bloqueada somente na layer ainda não fechada:**
+  checksum/container de transporte VBF/PHF; o checksum runtime CAL é gerado em RAM.
