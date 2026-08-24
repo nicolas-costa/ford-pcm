@@ -1,6 +1,6 @@
 # 19 — Proposta de patch: proteção de admissão (ventoinha)
 
-**Data:** 2026-08-23 (v3.1 — §7 codecave futura; scan cave `0x074CA8`)  
+**Data:** 2026-08-23 (v3.4 — apêndice D: asm cave+hook DRAFT)  
 **Firmware:** 9U75GB realcal (Duratec HE)  
 **Status:** nenhum patch aplicado. Flash bloqueado até checksum — ver **[doc 20](20-pcm-checksum-vs-tcm.md)** (modelo TCM **refutado** para PCM).  
 **Dependência:** docs 17–18 (o que o carro faz hoje)
@@ -227,7 +227,7 @@ Imagem: `9U75GB.ELMConfig_realcal_IDA_aligned.bin`, região código `0x0–0x100
 
 1. ~~**Xrefs** para `0x074CA8+`~~ — **fechado: 0 xrefs.**
 2. **Checksum** da strategy após patch de branch `sub_452A8` → cave.
-3. **Célula RAM** do latch de histerese.
+3. ~~**Célula RAM** do latch de histerese.~~ — **candidato `0x3FB138`** (apêndice C).
 
 **Hook (assembly `sub_452A8`):**
 
@@ -242,15 +242,14 @@ Imagem: `9U75GB.ELMConfig_realcal_IDA_aligned.bin`, região código `0x0–0x100
 Codecave ECT: inserir **após** `0x45320` (gate 3 OK), **antes** de `0x45334` — quarto
 critério que pode mandar para `0x45324`.
 
-**Próximo passo de maior ROI (quando/se retomar):** escolher byte RAM para `hs_ect_block`
-(`ida_ram_xref.py`); esboçar rotina em `0x74CA8`; patch `bl` em `0x45320`.
+**Implementação (DRAFT):** apêndice **D** — listing PPC, bytes do hook e da cave; **não flashar**.
 
 ### Pseudocódigo (produto, não assembly final)
 
 ```text
 ect = *0x3FAED8   // °F, FATO doc 17
 if ect < 185.0:
-    hs_ect_block = 1
+    hs_ect_block = 1   // *0x3FB138 = 1
 elif ect > 194.0:
     hs_ect_block = 0
 // else: hs_ect_block unchanged
@@ -265,8 +264,8 @@ if hs_ect_block:
 | Implementar só se… | Descartar se… |
 |---|---|
 | Cal (dimmer + 2b + 2c) não segura ECT no `--patch1` | Log mostra ECT estável > 80 °C com duty ~10 % |
-| Checksum strategy resolvido | Sem IDA para XREF da cave |
-| Célula RAM do latch identificada | Cal 6a (VSS mais baixo) já resolve o sintoma |
+| Checksum strategy resolvido | Cal 6a (VSS mais baixo) já resolve o sintoma |
+| ~~Célula RAM do latch~~ | Candidato **`0x3FB138`** — apêndice C |
 
 ---
 
@@ -311,11 +310,203 @@ Faixa `0x14E9xx`: só realcal (PHF mentiu).
 | Tamanho rotina estimado | 128–256 B; padding disponível **~557 KiB** |
 | `ECT_F` | `0x3FAED8` (°F) |
 | Limiares (chumbados) | 185 / 194 °F (85 / 90 °C) |
-| Estado histerese | **DESCONHECIDO** — célula RAM a definir |
-| Hook proposto | Após gate 3 (`0x45320` `ble loc_45334`), antes do path ativo |
+| Estado histerese | **`0x3FB138`** (`hs_ect_block`, u8) — ver apêndice C |
+| Hook proposto | `0x45320` `ble` → `b hs_ect_guard` — ver **apêndice D** |
 | Reset path | `0x45324` (`stfs f29` em P/D/I) |
 | Cave IDA artefato | `sub_7CCF0` gigante em região `0xFF` alta — **não** usar; cave em `0x74CA8` é pré-burro |
 | Checksum strategy | **DESCONHECIDO** |
+
+---
+
+## Apêndice C — latch `hs_ect_block` (varredura estática, 2026-08-23)
+
+**Método:** scan offline no BIN alinhado (equivalente a `ida_ram_xref.py` + trilha
+`addi rN,r13` → `stfs/lbz disp(rN)`). **Sem carro.**
+
+### Por que o scan ingênuo mente
+
+`disp(r13)` direto dá **0 hits** em `0x3FB114`–`0x3FB124`, mas `sub_452A8` **usa** essas
+células via `addi r27,r13,-0x4EE8` + `stfs 0(r27)`. Obrigatório incluir ponteiro de base
+(doc 15 §2).
+
+### Candidato primário — **`0x3FB138`**
+
+| Campo | Valor |
+|---|---|
+| EA | **`0x3FB138`** |
+| Nome proposto | `hs_ect_block` |
+| Tamanho | 1 byte; bloco **4 B livre** `0x3FB138`–`0x3FB13B` |
+| `disp(r13)` | **`-0x4EC8`** |
+| Posição | 8 B após `dem_130` (`0x3FB130`) |
+| Writers / readers stock | **0 / 0** (scan completo ROM) |
+
+Vizinhos ocupados (não usar):
+
+| EA | Writers stock (EA insn) |
+|---|---|
+| `0x3FB130` | `0x453DC` (`sub_452A8` — `dem_130`) |
+| `0x3FB134` | `0x45434`, `0x45440` (`sub_453F8`) |
+| `0x3FB13C` | `0x47350` |
+| `0x3FB144` | `0x47898` (`sub_47848`) |
+
+### Fallback — **`0x3FB1D4`**
+
+4 B livres, 0 writers; `disp(r13) = -0x4E2C`. Mais longe de `dem_130`.
+
+### Uso na codecave
+
+```text
+lbz   rN, -0x4EC8(r13)
+...
+stb   rN, -0x4EC8(r13)
+```
+
+Boot: **0** = não bloqueado. Repetir `ida_ram_xref.py 0x3FB138` no IDA antes de gravar.
+
+Log de campo: **só depois** do flash, para ver o byte alternar com ECT — não para escolher o EA.
+
+---
+
+## Apêndice D — codecave `hs_ect_guard` + hook (`DRAFT`, não flashar)
+
+**Status:** especificação de implementação apenas. **Fora da fila de flash** (§7).  
+**Pré-requisitos:** apêndices B (cave `0x074CA8`), C (latch `0x3FB138`), checksum de **código**
+(doc 20 — Codex).  
+**Imagem:** `9U75GB.ELMConfig_realcal_IDA_aligned.bin`.
+
+### D.1 — O que este patch faz
+
+Substitui o `ble` do gate 3 em `sub_452A8` por salto incondicional à rotina
+`hs_ect_guard` em `0x074CA8`. A cave:
+
+1. **Reexecuta o gate 3** (VSS ≤ 40 mph) — necessário porque o hook deixa de ser
+   condicional.
+2. Atualiza o latch `hs_ect_block` (`0x3FB138`) com histerese 185 / 194 °F.
+3. Desvia para o **mesmo** reset stock (`0x45324`) ou path ativo (`0x45334`).
+
+Sem alterar gates 1/2, tabelas P/D/I nem `dem_130` fora deste quarto critério.
+
+### D.2 — Hook (1 word)
+
+| EA | Stock | Patch | Semântica |
+|---|---|---|---|
+| **`0x45320`** | `40810014` (`ble loc_45334`) | **`4800BE62`** (`b loc_74CA8`) | Sempre entra na cave após gates 1/2 OK |
+
+**FATO (IDA):** trecho stock em `0x45318`–`0x45320`:
+
+```text
+45318  lfs       f9, -0x39D4(r13)     ; VSS mph (0x3FC62C)
+4531c  fcmpu     cr0, f9, f8          ; vs limiar 40 mph (cal -0x4B30(r2))
+45320  ble       loc_45334            ; → patch: b hs_ect_guard
+```
+
+**Não usar `bl` no hook.** `sub_452A8` não salvou LR desde o prólogo (`0x452BC`);
+`bl` deixaria `LR = 0x45324` e corromperia o epílogo (`0x453E4` / `loc_6CC84`).
+
+### D.3 — Contrato de registradores em `0x45320` (pós-gates 1/2)
+
+| Reg | Papel em `sub_452A8` | Cave |
+|---|---|---|
+| `r2` | TOC | **Lido** (limiar VSS gate 3) — **preservar** |
+| `r13` | SDA (`0x400000`) | Lido/escrito (ECT, latch, VSS) — **preservar** |
+| `r25`–`r31` | Ponteiros P/D/I / estado | **Não tocar** |
+| `f28` | `dt` do filtro I | **Não tocar** |
+| `f29` | `0.0` (reset P/D/I) | **Não tocar** — destino `0x45324` usa `stfs f29,…` |
+| `f0`, `f1`, `f8`, `f9` | Scratch / gates | **Pode clobber** — `0x45334` recarrega antes do interp |
+| `cr0` | Flags dos gates | **Pode clobber** |
+| `LR` | Retorno do caller | **Não alterar** — por isso hook = `b`, não `bl` |
+
+### D.4 — Listing `hs_ect_guard` @ `0x074CA8`
+
+Pool de floats no **fim** da rotina (`0x074D0C` / `0x074D10`). Tamanho total:
+**108 bytes** (`0x6C`).
+
+```text
+EA       bytes      instrução
+------   ---------  ------------------------------------------
+074CA8   C102B4D0   lfs       f8, -0x4B30(r2)      ; gate3 limiar mph
+074CAC   C12DC62C   lfs       f9, -0x39D4(r13)     ; VSS @ 0x3FC62C
+074CB0   FC094000   fcmpu     cr0, f9, f8
+074CB4   41810008   ble       gate3_ok             ; f9≤f8 → segue ECT
+074CB8   4BFF419B   b         dem130_reset         ; → 0x45324 (stock)
+074CBC   gate3_ok:
+074CBC   C00DAED8   lfs       f0, -0x5128(r13)     ; ECT_F @ 0x3FAED8
+074CC0   3D800007   addis     r12, 0, 0x7          ; ptr pool (hi)
+074CC4   398C4D0C   addi      r12, r12, 0x4D0C     ; → 0x074D0C
+074CC8   C02C0000   lfs       f1, 0(r12)           ; 185.0 °F
+074CCC   FC000800   fcmpu     cr0, f0, f1
+074CD0   41800014   blt       set_block              ; ECT < 85 °C
+074CD4   C02C0004   lfs       f1, 4(r12)           ; 194.0 °F
+074CD8   FC000800   fcmpu     cr0, f0, f1
+074CDC   41810014   bgt       clear_block            ; ECT > 90 °C
+074CE0   48000006   b         check_latch            ; faixa 85–90: mantém latch
+074CE4   set_block:
+074CE4   39800001   li        r12, 1
+074CE8   998DB138   stb       r12, -0x4EC8(r13)     ; hs_ect_block = 1
+074CEC   48000003   b         check_latch
+074CF0   clear_block:
+074CF0   39800000   li        r12, 0
+074CF4   998DB138   stb       r12, -0x4EC8(r13)     ; hs_ect_block = 0
+074CF8   check_latch:
+074CF8   898DB138   lbz       r12, -0x4EC8(r13)
+074CFC   2C0C0000   cmpwi     cr0, r12, 0
+074D00   41820008   beq       active_path            ; latch==0 → ativo
+074D04   4BFF4188   b         dem130_reset           ; → 0x45324
+074D08   active_path:
+074D08   4BFF418B   b         dem130_active            ; → 0x45334
+074D0C   43390000   .float    185.0                  ; 85 °C
+074D10   43420000   .float    194.0                  ; 90 °C
+```
+
+**Destinos verificados (encode/decode):**
+
+| Branch | Origem | Alvo |
+|---|---|---|
+| `dem130_reset` | `0x74CB8`, `0x74D04` | **`0x45324`** |
+| `dem130_active` | `0x74D08` | **`0x45334`** |
+| `hs_ect_guard` (hook) | `0x45320` | **`0x74CA8`** |
+
+### D.5 — Fluxo (equivalente ao pseudocódigo §7)
+
+```text
+sub_452A8 gates 1/2 OK
+  → b hs_ect_guard
+      → gate3 stock (VSS) falhou?  → 0x45324 reset
+      → ECT < 185 °F?  latch←1
+      → ECT > 194 °F?  latch←0
+      → latch≠0?       → 0x45324 reset
+      → senão          → 0x45334 ativo (interp P, clamp, dem_130)
+```
+
+### D.6 — Dump contíguo (cave + pool)
+
+Offset `0x074CA8`, **108 bytes** (`0x6C`):
+
+```text
+C102B4D0 C12DC62C FC094000 41810008 4BFF419B C00DAED8
+3D800007 398C4D0C C02C0000 FC000800 41800014 C02C0004
+FC000800 41810014 48000006 39800001 998DB138 48000003
+39800000 998DB138 898DB138 2C0C0000 41820008 4BFF4188
+4BFF418B 43390000 43420000
+```
+
+### D.7 — Checklist antes de flash (se §7 for aprovado)
+
+| # | Item |
+|---|---|
+| 1 | Log `--patch1` pós-cal ainda mostra overcool (critério §7) |
+| 2 | Checksum de **código** resolvido (não só cal VBF) |
+| 3 | `ida_ram_xref.py 0x3FB138` no IDA confirma 0 writers/readers |
+| 4 | ABORT se `0x45320` stock ≠ `40810014` ou cave ≠ `0xFF…` |
+| 5 | Um flash; log `--patch1` + ECT cruzando 85/90 °C para ver latch |
+
+### D.8 — O que este patch **não** faz
+
+- Não arma heat-soak ao subir ECT acima de 90 °C (só libera o ramo).
+- Não substitui dimmer nem gates 2b/2c/2d — continua sendo **último recurso**.
+- Não inicializa `hs_ect_block` em boot explicitamente; assume **0** (zona BSS
+  da imagem). **DESCONHECIDO:** se algum init de RAM sobrescreve `0x3FB138` antes
+  do primeiro `sub_452A8` — validar com dump KOEO se necessário.
 
 ---
 
@@ -328,3 +519,5 @@ Faixa `0x14E9xx`: só realcal (PHF mentiu).
 | v3 | Barra 45 °C fora. Dimmer x₂=29 (~10 % stuck). Fila tropical G2/termostato/G1. Log `--patch1`. Duty→ECT empírico, não spec. |
 | v3.1 | §7 codecave ECT (futuro, opcional). Cave `0x074CA8` scan bin. Limiares chumbados. Apêndice B. |
 | v3.2 | IDA: **0 xrefs** em `0x74CA8`; `sub_74BC4` última função; hook após `0x45320`. |
+| v3.3 | Apêndice C: latch candidato **`0x3FB138`** (`-0x4EC8(r13)`), scan estático BIN. |
+| v3.4 | Apêndice D: asm **`hs_ect_guard`** @ `0x74CA8`, hook `b` @ `0x45320`, contrato LR/gate3. |
